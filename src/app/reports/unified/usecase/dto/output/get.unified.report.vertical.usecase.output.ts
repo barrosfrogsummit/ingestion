@@ -1,0 +1,16 @@
+import UnifiedReportVertical from '../../../domain/entity/unified.report.vertical.entity'
+
+export default class GetUnifiedReportVerticalUseCaseOutput {
+  id: number
+  name: string
+  createdAt: Date
+  updatedAt: Date
+
+  constructor(vertical: UnifiedReportVertical) {
+    this.id = vertical.id
+    this.name = vertical.name
+    this.createdAt = vertical.createdAt
+    this.updatedAt = vertical.updatedAt
+  }
+}
+

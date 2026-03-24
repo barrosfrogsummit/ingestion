@@ -1,0 +1,4 @@
+export enum DATABASE_CONNECTIONS {
+    REPORTS = 'REPORTS',
+    FINANCIAL = 'FINANCIAL'
+}

@@ -1,0 +1,7 @@
+export enum ChartType {
+  PLATFORM = 'PLATFORM',
+  OBJECTIVE = 'OBJECTIVE',
+  VERTICAL = 'VERTICAL',
+  CAMPAIGN = 'CAMPAIGN',
+}
+

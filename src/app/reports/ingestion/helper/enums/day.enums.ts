@@ -1,0 +1,4 @@
+export  enum DayEnum {
+  MIN_DAY_TO_RESYNC_LAST_MONTH = 1,
+  MAX_DAY_TO_RESYNC_LAST_MONTH = 2,
+}

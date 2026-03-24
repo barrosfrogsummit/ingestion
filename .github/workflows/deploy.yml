@@ -1,0 +1,187 @@
+name: Deploy to ECS
+
+on:
+  push:
+    branches: [develop, main]
+
+permissions:
+  id-token: write
+  contents: write
+
+concurrency:
+  group: ${{ github.ref_name }}-deploy
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: publya/ingestion
+  CONTAINER_NAME: ingestion
+  CONTAINER_PORT: 3000
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      terraform_vars_file: ${{ steps.vars.outputs.terraform_vars_file }}
+      environment: ${{ steps.vars.outputs.environment }}
+      terraform_state_key: ${{ steps.vars.outputs.terraform_state_key }}
+    steps:
+      - name: Set environment-specific variables
+        id: vars
+        run: |
+          if [[ "${{ github.ref_name }}" == "main" ]]; then
+            echo "terraform_vars_file=terraform/terraform.prd.tfvars" >> $GITHUB_OUTPUT
+            echo "environment=prd" >> $GITHUB_OUTPUT
+            echo "terraform_state_key=publya-ingestion/terraform.prd.tfstate" >> $GITHUB_OUTPUT
+          else
+            echo "terraform_vars_file=terraform/terraform.dev.tfvars" >> $GITHUB_OUTPUT
+            echo "environment=dev" >> $GITHUB_OUTPUT
+            echo "terraform_state_key=publya-ingestion/terraform.dev.tfstate" >> $GITHUB_OUTPUT
+          fi
+
+  create-ecr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create ECR repository if not exists
+        run: |
+          aws ecr describe-repositories --repository-names ${{ env.ECR_REPOSITORY }} || \
+          aws ecr create-repository --repository-name ${{ env.ECR_REPOSITORY }}
+
+  build-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [prepare, create-ecr]
+    outputs:
+      image_tag: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Get version from package.json
+        id: version
+        run: echo "version=v$(node -p 'require("./package.json").version')-$(echo $GITHUB_SHA | cut -c1-12)" >> $GITHUB_OUTPUT
+
+      - name: Build, tag and push image to ECR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  terraform-plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [prepare, build-image]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.0
+
+      - name: Terraform Init
+        run: |
+          cd terraform && terraform init \
+            -backend-config="key=${{ needs.prepare.outputs.terraform_state_key }}"
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          cd terraform && terraform plan \
+            -var-file="$(basename ${{ needs.prepare.outputs.terraform_vars_file }})" \
+            -var="image_tag=${{ needs.build-image.outputs.image_tag }}" \
+            -out=tfplan
+
+      - name: Upload Terraform Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ needs.prepare.outputs.environment }}
+          path: terraform/tfplan
+          retention-days: 1
+
+  terraform-apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [prepare, terraform-plan]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.0
+
+      - name: Terraform Init
+        run: |
+          cd terraform && terraform init \
+            -backend-config="key=${{ needs.prepare.outputs.terraform_state_key }}"
+
+      - name: Download Terraform Plan
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ needs.prepare.outputs.environment }}
+          path: terraform/
+
+      - name: Terraform Apply
+        run: cd terraform && terraform apply -auto-approve tfplan
+
+      - name: Get version from package.json
+        id: version
+        run: echo "VERSION=$(node -p "require('./package.json').version")" >> $GITHUB_OUTPUT
+
+      - name: Create Release with notes
+        if: github.ref_name == 'main'
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: v${{ steps.version.outputs.VERSION }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
